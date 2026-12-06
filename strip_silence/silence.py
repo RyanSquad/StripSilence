@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from strip_silence.config import (
     DEFAULT_PAD_AFTER,
     DEFAULT_PAD_BEFORE,
+    DEFAULT_TRIGGER_PHRASE,
+    FINAL_WORD_BUFFER_SECONDS,
     SPEECH_GAP_THRESHOLD,
 )
 from strip_silence.repeats import drop_repeated_takes, group_speech_utterances
@@ -62,6 +64,39 @@ def merge_ranges(ranges: list[TimeRange]) -> list[TimeRange]:
     return merged
 
 
+def subtract_ranges(
+    ranges: list[TimeRange],
+    excluded_ranges: list[TimeRange],
+) -> list[TimeRange]:
+    """Remove excluded time spans from keep ranges."""
+    if not ranges or not excluded_ranges:
+        return list(ranges)
+
+    exclusions = merge_ranges(excluded_ranges)
+    remaining: list[TimeRange] = []
+    for original in ranges:
+        fragments = [original]
+        for excluded in exclusions:
+            next_fragments: list[TimeRange] = []
+            for fragment in fragments:
+                if excluded.end <= fragment.start or excluded.start >= fragment.end:
+                    next_fragments.append(fragment)
+                    continue
+                if fragment.start < excluded.start:
+                    next_fragments.append(
+                        TimeRange(start=fragment.start, end=excluded.start)
+                    )
+                if excluded.end < fragment.end:
+                    next_fragments.append(
+                        TimeRange(start=excluded.end, end=fragment.end)
+                    )
+            fragments = next_fragments
+            if not fragments:
+                break
+        remaining.extend(fragment for fragment in fragments if fragment.end > fragment.start)
+    return remaining
+
+
 def build_keep_intervals(
     words: list[WordTiming],
     duration: float,
@@ -69,13 +104,16 @@ def build_keep_intervals(
     pad_after: float = DEFAULT_PAD_AFTER,
     gap_threshold: float = SPEECH_GAP_THRESHOLD,
     remove_repeats: bool = False,
+    trigger_phrase: str = DEFAULT_TRIGGER_PHRASE,
+    excluded_ranges: list[TimeRange] | None = None,
 ) -> KeepIntervalsResult:
     """
     Expand speech blocks by padding, clamp to media duration, merge overlaps.
 
     pad_after: seconds kept after speech ends
     pad_before: seconds kept before speech begins again
-    remove_repeats: drop earlier false-start takes before padding
+    remove_repeats: drop partial sentences ending with the trigger phrase
+    trigger_phrase: phrase that marks the previous take for removal
     """
     if duration < 0:
         raise ValueError("duration must be non-negative")
@@ -85,25 +123,46 @@ def build_keep_intervals(
     dropped_utterances = 0
     dropped_ranges: list[tuple[float, float]] = []
     working_words = words
+    protected_exclusions = list(excluded_ranges or [])
 
     if remove_repeats:
-        drop_result = drop_repeated_takes(words, gap_threshold=gap_threshold)
+        drop_result = drop_repeated_takes(
+            words,
+            trigger_phrase=trigger_phrase,
+            gap_threshold=gap_threshold,
+        )
         working_words = drop_result.words
         dropped_utterances = drop_result.dropped_utterances
         dropped_ranges = list(drop_result.dropped_ranges)
+        protected_exclusions.extend(
+            TimeRange(start=start, end=end)
+            for start, end in drop_result.dropped_ranges
+        )
 
     blocks = group_speech_blocks(working_words, gap_threshold=gap_threshold)
     padded: list[TimeRange] = []
-    for block in blocks:
+    for index, block in enumerate(blocks):
+        end_padding = pad_after
+        if index == len(blocks) - 1:
+            end_padding = max(pad_after, FINAL_WORD_BUFFER_SECONDS)
         expanded = TimeRange(
             start=block.start - pad_before,
-            end=block.end + pad_after,
+            end=block.end + end_padding,
         ).clamped(duration)
         if expanded is not None:
             padded.append(expanded)
 
     return KeepIntervalsResult(
-        intervals=merge_ranges(padded),
+        intervals=merge_ranges(
+            subtract_ranges(
+                padded,
+                [
+                    clamped
+                    for excluded in protected_exclusions
+                    if (clamped := excluded.clamped(duration)) is not None
+                ],
+            )
+        ),
         dropped_utterances=dropped_utterances,
         dropped_ranges=dropped_ranges,
     )

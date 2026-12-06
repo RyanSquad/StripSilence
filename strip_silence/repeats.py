@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from strip_silence.config import (
+    DEFAULT_TRIGGER_PHRASE,
     REPEAT_COMPARE_WORD_WINDOW,
-    REPEAT_MAX_GAP_SECONDS,
     REPEAT_MIN_PREFIX_WORDS,
     REPEAT_SHORT_COVERAGE,
     REPEAT_SIMILARITY_THRESHOLD,
@@ -35,6 +35,133 @@ def tokenize_words(words: list[WordTiming]) -> list[str]:
         if token:
             tokens.append(token)
     return tokens
+
+
+@dataclass(frozen=True)
+class WordIndexRange:
+    """Inclusive word-index range to remove from a transcript."""
+
+    start_index: int
+    end_index: int
+
+
+def merge_word_ranges(ranges: list[WordIndexRange]) -> list[WordIndexRange]:
+    """Merge overlapping or adjacent inclusive word-index ranges."""
+    if not ranges:
+        return []
+
+    ordered = sorted(ranges, key=lambda item: (item.start_index, item.end_index))
+    merged: list[WordIndexRange] = [ordered[0]]
+    for current in ordered[1:]:
+        last = merged[-1]
+        if current.start_index <= last.end_index + 1:
+            merged[-1] = WordIndexRange(
+                start_index=last.start_index,
+                end_index=max(last.end_index, current.end_index),
+            )
+        else:
+            merged.append(current)
+    return merged
+
+
+def filter_words_by_ranges(
+    words: list[WordTiming],
+    ranges: list[WordIndexRange],
+) -> list[WordTiming]:
+    """Return words outside the supplied inclusive index ranges."""
+    if not ranges:
+        return list(words)
+
+    removed_indices = {
+        index
+        for word_range in merge_word_ranges(ranges)
+        for index in range(word_range.start_index, word_range.end_index + 1)
+    }
+    return [word for index, word in enumerate(words) if index not in removed_indices]
+
+
+def word_ranges_to_time_ranges(
+    words: list[WordTiming],
+    ranges: list[WordIndexRange],
+) -> list[tuple[float, float]]:
+    """Convert inclusive word-index ranges into timestamp ranges."""
+    ordered = sorted(words, key=lambda word: (word.start, word.end))
+    return [
+        (ordered[word_range.start_index].start, ordered[word_range.end_index].end)
+        for word_range in merge_word_ranges(ranges)
+        if 0 <= word_range.start_index <= word_range.end_index < len(ordered)
+    ]
+
+
+def _is_sentence_boundary(text: str) -> bool:
+    return bool(re.search(r"""[.!?](?:["'”’)\]]*)$""", text.strip()))
+
+
+def _sentence_start_index(
+    words: list[WordTiming],
+    trigger_start_index: int,
+    gap_threshold: float,
+) -> int:
+    """Find the start of the partial sentence before a trigger phrase."""
+    for index in range(trigger_start_index, 0, -1):
+        previous = words[index - 1]
+        current = words[index]
+        if _is_sentence_boundary(previous.text):
+            return index
+        if current.start - previous.end > gap_threshold:
+            return index
+    return 0
+
+
+def find_trigger_ranges(
+    words: list[WordTiming],
+    trigger_phrase: str = DEFAULT_TRIGGER_PHRASE,
+    gap_threshold: float = SPEECH_GAP_THRESHOLD,
+) -> list[WordIndexRange]:
+    """
+    Find phrases that remove the preceding partial sentence and the trigger.
+
+    Matching is case-insensitive and ignores punctuation. A sentence boundary
+    or a long speech gap limits how far backward the removal can reach.
+    """
+    ordered = sorted(words, key=lambda word: (word.start, word.end))
+    phrase_tokens = [
+        token
+        for token in (normalize_token(part) for part in trigger_phrase.split())
+        if token
+    ]
+    if not ordered or not phrase_tokens:
+        return []
+
+    timed_tokens = [
+        (index, normalize_token(word.text))
+        for index, word in enumerate(ordered)
+    ]
+    timed_tokens = [
+        (index, token) for index, token in timed_tokens if token
+    ]
+
+    matches: list[WordIndexRange] = []
+    phrase_length = len(phrase_tokens)
+    for token_index in range(len(timed_tokens) - phrase_length + 1):
+        candidate = timed_tokens[token_index : token_index + phrase_length]
+        if [token for _, token in candidate] != phrase_tokens:
+            continue
+
+        trigger_start_index = candidate[0][0]
+        trigger_end_index = candidate[-1][0]
+        matches.append(
+            WordIndexRange(
+                start_index=_sentence_start_index(
+                    ordered,
+                    trigger_start_index,
+                    gap_threshold,
+                ),
+                end_index=trigger_end_index,
+            )
+        )
+
+    return merge_word_ranges(matches)
 
 
 def shared_prefix_length(a: list[str], b: list[str]) -> int:
@@ -179,54 +306,30 @@ def _trim_intra_utterance_restart(utterance: SpeechUtterance) -> tuple[SpeechUtt
 def drop_repeated_takes(
     words: list[WordTiming],
     *,
+    trigger_phrase: str = DEFAULT_TRIGGER_PHRASE,
     gap_threshold: float = SPEECH_GAP_THRESHOLD,
-    max_gap_seconds: float = REPEAT_MAX_GAP_SECONDS,
 ) -> RepeatDropResult:
     """
-    Drop earlier utterances that look like false starts before a restart.
+    Drop partial sentences ending with the configured deletion trigger.
 
-    Keeps the last take in a chain of similar back-to-back statements.
+    The trigger phrase is matched against timed words, and each match removes
+    the current partial sentence plus the trigger phrase itself.
     """
-    utterances = group_speech_utterances(words, gap_threshold=gap_threshold)
-    if not utterances:
-        return RepeatDropResult(words=[], dropped_utterances=0, dropped_ranges=[])
-
-    cleaned: list[SpeechUtterance] = []
-    dropped_ranges: list[tuple[float, float]] = []
-    intra_drops = 0
-
-    for utterance in utterances:
-        trimmed, changed = _trim_intra_utterance_restart(utterance)
-        if changed:
-            dropped_ranges.append((utterance.start, trimmed.start))
-            intra_drops += 1
-        cleaned.append(trimmed)
-
-    keep_flags = [True] * len(cleaned)
-
-    # Walk pairs; mark earlier as drop when later is a retake. Chains collapse to last.
-    for index in range(len(cleaned) - 1):
-        earlier = cleaned[index]
-        later = cleaned[index + 1]
-        gap = later.start - earlier.end
-        if gap < 0 or gap > max_gap_seconds:
-            continue
-        if is_retake(earlier.tokens, later.tokens):
-            keep_flags[index] = False
-
-    # If A~B and B~C, A and B are dropped; only C remains. Already handled by pairwise.
-
-    kept_utterances = [u for u, keep in zip(cleaned, keep_flags) if keep]
-    for utterance, keep in zip(cleaned, keep_flags):
-        if not keep:
-            dropped_ranges.append((utterance.start, utterance.end))
-
-    dropped_count = keep_flags.count(False) + intra_drops
-    kept_words = [word for utterance in kept_utterances for word in utterance.words]
-    kept_words.sort(key=lambda w: (w.start, w.end))
+    ordered = sorted(words, key=lambda word: (word.start, word.end))
+    ranges = find_trigger_ranges(
+        ordered,
+        trigger_phrase=trigger_phrase,
+        gap_threshold=gap_threshold,
+    )
+    if not ranges:
+        return RepeatDropResult(
+            words=ordered,
+            dropped_utterances=0,
+            dropped_ranges=[],
+        )
 
     return RepeatDropResult(
-        words=kept_words,
-        dropped_utterances=dropped_count,
-        dropped_ranges=dropped_ranges,
+        words=filter_words_by_ranges(ordered, ranges),
+        dropped_utterances=len(ranges),
+        dropped_ranges=word_ranges_to_time_ranges(ordered, ranges),
     )
